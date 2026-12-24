@@ -41,8 +41,10 @@ LANES = 3
 
 HIGHSCORE_FILE = "highscore.json"
 
-CAR_HALF = 0.16            # player half-width in road fraction
+CAR_HALF = 0.13            # player half-width in road fraction (slightly forgiving)
 MAX_OFFSET = 0.82          # how far the player can steer
+LANE_XS = (-2.0 / 3.0, 0.0, 2.0 / 3.0)   # centre of the 3 lanes (road fraction)
+FIRST_OBSTACLE_Z = 18000   # warm-up distance before the first obstacle
 
 # ----------------------------------------------------------------------------
 # Palette (synthwave / neon)
@@ -69,9 +71,9 @@ WHITE = (240, 245, 255)
 TEXT_SEC = (150, 162, 196)
 
 OBSTACLE_KINDS = {
-    "cone":    {"w": 520,  "h": 760,  "half": 0.12, "color": (255, 150, 40)},
-    "barrier": {"w": 1150, "h": 620,  "half": 0.22, "color": (255, 70, 96)},
-    "mine":    {"w": 560,  "h": 560,  "half": 0.13, "color": (170, 90, 255)},
+    "cone":    {"w": 520,  "h": 760,  "half": 0.10, "color": (255, 150, 40)},
+    "barrier": {"w": 1150, "h": 620,  "half": 0.19, "color": (255, 70, 96)},
+    "mine":    {"w": 560,  "h": 560,  "half": 0.11, "color": (170, 90, 255)},
 }
 
 # ----------------------------------------------------------------------------
@@ -350,25 +352,33 @@ class FloatingText:
         surface.blit(txt, txt.get_rect(center=(int(self.x), int(self.y))))
 
 class SpeedLine:
+    """Radial streak flying outward from the screen centre (speed tunnel)."""
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.x = random.randint(0, WIDTH)
-        self.y = random.randint(-HEIGHT, 0)
-        self.length = random.randint(30, 90)
-        self.spd = random.uniform(900, 1900)
-        self.alpha = random.randint(50, 160)
+        self.angle = random.uniform(0, math.tau)
+        self.radius = random.uniform(240, 420)
+        self.spd = random.uniform(550, 1100)
+        self.length = random.uniform(24, 70)
+        self.alpha = random.randint(60, 170)
 
     def update(self, dt):
-        self.y += self.spd * dt
-        if self.y > HEIGHT + self.length:
+        self.radius += self.spd * dt * (self.radius / 300.0)
+        if self.radius > 780:
             self.reset()
-            self.y = -self.length
 
     def draw(self, surface):
-        pygame.draw.line(surface, (180, 230, 255, self.alpha),
-                         (self.x, self.y), (self.x, self.y + self.length), 2)
+        dx, dy = math.cos(self.angle), math.sin(self.angle)
+        cx, cy = WIDTH // 2, HEIGHT // 2 + 40
+        fade_in = clamp((self.radius - 220) / 260.0, 0.0, 1.0)
+        fade_out = clamp((780 - self.radius) / 220.0, 0.0, 1.0)
+        a = int(self.alpha * fade_in * fade_out)
+        if a <= 0:
+            return
+        x1, y1 = cx + dx * self.radius, cy + dy * self.radius
+        x2, y2 = cx + dx * (self.radius + self.length), cy + dy * (self.radius + self.length)
+        pygame.draw.line(surface, (180, 230, 255, a), (x1, y1), (x2, y2), 2)
 
 # ----------------------------------------------------------------------------
 # Button (UI)
@@ -434,9 +444,9 @@ def draw_segment(surface, seg):
         (s["x1"] - s["w1"], s["y1"]), (s["x1"] + s["w1"], s["y1"]),
         (s["x2"] + s["w2"], s["y2"]), (s["x2"] - s["w2"], s["y2"]),
     ])
-    # Lane lines (dashed on light segments)
+    # Lane lines (dashed on light segments) — at the thirds, making 3 lanes
     if c == "light":
-        for off in (-0.5, 0.5):
+        for off in (-1.0 / 3.0, 1.0 / 3.0):
             lx1 = s["x1"] + off * s["w1"]
             lx2 = s["x2"] + off * s["w2"]
             pygame.draw.line(surface, LANE_COL, (lx1, s["y1"]), (lx2, s["y2"]), 3)
@@ -484,7 +494,7 @@ def render_world(surface, fx, position, player_x, traveled, obstacles_by_seg,
 
 def draw_sprite(surface, fx, scr, obs, icons):
     scale = scr["scale"]
-    sx = scr["x1"] + (obs["offset"] / ROAD_WIDTH) * scr["w1"]
+    sx = scr["x1"] + obs["offset"] * scr["w1"]
     sy = scr["y1"]
     dest_w = scale * obs["w"] * WIDTH / 2
     dest_h = scale * obs["h"] * HEIGHT / 2
@@ -502,9 +512,14 @@ def draw_sprite(surface, fx, scr, obs, icons):
 # ----------------------------------------------------------------------------
 # Rendering: player + HUD
 # ----------------------------------------------------------------------------
-def draw_player(surface, car_img, player_x, tilt, bounce, boosting):
+def draw_player(surface, car_img, player_x, tilt, bounce, boosting, braking=False):
     base_x = WIDTH // 2
     base_y = HEIGHT - 36 + bounce
+    # Brake-light glow
+    if braking:
+        glow = pygame.Surface((150, 26), pygame.SRCALPHA)
+        pygame.draw.ellipse(glow, (255, 40, 60, 150), (0, 0, 150, 26))
+        surface.blit(glow, (base_x - 75, base_y + 16))
     # Flame when boosting
     if boosting:
         flame = random.randint(20, 40)
@@ -570,7 +585,7 @@ def draw_hud(surface, score, highscore, kmh, ratio, boost, muted):
     surface.blit(sp2, (285, 24))
 
     mute_text = "M: Unmute" if muted else "M: Mute"
-    hint = lbl.render(f"P: Pause   SHIFT: Nitro   {mute_text}", True, TEXT_SEC)
+    hint = lbl.render(f"P: Pause  SHIFT: Nitro  DOWN: Brake  {mute_text}", True, TEXT_SEC)
     surface.blit(hint, hint.get_rect(right=WIDTH - 24, centery=25))
 
     draw_speedometer(surface, kmh, ratio)
@@ -598,7 +613,7 @@ def draw_intro(surface, highscore, mouse_pos, play_btn, quit_btn, t):
     hs = get_font(22, bold=True).render(f"HIGH SCORE: {highscore}", True, (245, 200, 80))
     surface.blit(hs, hs.get_rect(center=(WIDTH // 2, 268)))
     ctrl = get_font(15).render(
-        "Arrows / A·D steer   •   SHIFT = Nitro   •   SPACE to start",
+        "Arrows / A·D steer   •   SHIFT = Nitro   •   DOWN = Brake   •   SPACE to start",
         True, TEXT_SEC)
     surface.blit(ctrl, ctrl.get_rect(center=(WIDTH // 2, 312)))
     play_btn.draw(surface, mouse_pos)
@@ -666,11 +681,13 @@ def main():
     shake_frames = 0
     obstacles = []                # list of dicts (absolute z)
     obstacles_by_seg = {}         # seg_index -> [obs]
-    spawn_z = 3000
+    spawn_z = FIRST_OBSTACLE_Z
+    last_free_lane = 1            # lane (0/1/2) kept free by the last group
     particles = []
     floating_texts = []
     speed_lines = [SpeedLine() for _ in range(26)]
     boost_factor = 0.0
+    braking_factor = 0.0
 
     normal_max = SEGMENT_LENGTH / (1.0 / FPS)      # 12000
     boost_max = normal_max * 1.5
@@ -678,18 +695,25 @@ def main():
     def start_new_game():
         nonlocal player_x, tilt, bounce, position, traveled, speed, score
         nonlocal new_record, countdown, boost_amount, shake_frames, state
-        nonlocal obstacles, obstacles_by_seg, spawn_z
+        nonlocal obstacles, obstacles_by_seg, spawn_z, last_free_lane
+        nonlocal boost_factor, braking_factor
         player_x = 0.0
         tilt = 0.0
+        bounce = 0.0
+        position = 0.0
+        traveled = 0.0
         speed = 0.0
         score = 0
         new_record = False
         countdown = 3.0
         boost_amount = 1.0
+        boost_factor = 0.0
+        braking_factor = 0.0
         shake_frames = 0
         obstacles = []
         obstacles_by_seg = {}
-        spawn_z = 3500
+        spawn_z = FIRST_OBSTACLE_Z
+        last_free_lane = 1
         particles.clear()
         floating_texts.clear()
         state = "playing"
@@ -725,23 +749,48 @@ def main():
             elif state == "playing":
                 pygame.mixer.music.unpause()
 
-    def spawn_obstacle(z):
-        offset = random.uniform(-MAX_OFFSET, MAX_OFFSET)
-        kind = random.choice(["cone", "barrier", "mine"])
+    def current_difficulty():
+        """0 (gentle warm-up) -> 1 (full speed), from score and distance."""
+        return clamp(max(score / 50.0, traveled / 260000.0), 0.0, 1.0)
+
+    def spawn_obstacle(z, lane):
+        kind = random.choices(["cone", "barrier", "mine"], weights=[45, 25, 30])[0]
         info = OBSTACLE_KINDS[kind]
-        obs = {"z": z, "offset": offset, "kind": kind, "w": info["w"],
-               "h": info["h"], "half": info["half"], "hit": False}
+        obs = {"z": z, "lane": lane, "offset": LANE_XS[lane], "kind": kind,
+               "w": info["w"], "h": info["h"], "half": info["half"], "hit": False}
         obstacles.append(obs)
         seg_idx = int(z // SEGMENT_LENGTH) % len(TRACK)
         obstacles_by_seg.setdefault(seg_idx, []).append(obs)
 
+    def spawn_obstacle_group(z):
+        """Block 1-2 of the 3 lanes, always leaving a reachable lane free."""
+        nonlocal last_free_lane
+        d = current_difficulty()
+        # The guaranteed-free lane is at most one lane away from the previous
+        # group's free lane, so the player can always steer into it in time.
+        reachable = [l for l in range(LANES) if abs(l - last_free_lane) <= 1]
+        free_lane = random.choice(reachable)
+        blocked = [l for l in range(LANES) if l != free_lane]
+        if d < 0.15:
+            count = 1
+        elif d < 0.4:
+            count = 2 if random.random() < 0.45 else 1
+        else:
+            count = 2 if random.random() < 0.72 else 1
+        for lane in random.sample(blocked, count):
+            spawn_obstacle(z, lane)
+        last_free_lane = free_lane
+
     def manage_obstacles():
         nonlocal spawn_z
-        # Spawn ahead
+        # Spawn groups ahead, spaced by *time* (not fixed distance) so the
+        # player always gets a fair reaction window at any speed.
         while spawn_z < traveled + DRAW_DISTANCE * SEGMENT_LENGTH:
-            spawn_obstacle(spawn_z)
-            gap = random.uniform(900, 1700) - min(score * 6, 500)
-            spawn_z += max(600, gap)
+            spawn_obstacle_group(spawn_z)
+            d = current_difficulty()
+            expected_speed = lerp(normal_max * 0.58, normal_max, d)
+            gap_seconds = lerp(1.55, 0.95, d) * random.uniform(0.92, 1.22)
+            spawn_z += max(5200, expected_speed * gap_seconds)
         # Remove far behind
         for obs in obstacles[:]:
             if obs["z"] < traveled - 1200:
@@ -751,15 +800,22 @@ def main():
                     obstacles_by_seg[seg_idx].remove(obs)
 
     def check_collisions(prev_t):
-        nonlocal score
+        nonlocal score, boost_amount
         for obs in obstacles:
             if obs["hit"]:
                 continue
             if prev_t < obs["z"] <= traveled:
                 obs["hit"] = True
-                if abs(player_x - obs["offset"]) < (CAR_HALF + obs["half"]):
+                gap = abs(player_x - obs["offset"])
+                if gap < (CAR_HALF + obs["half"]):
                     trigger_crash()
                     return
+                elif gap < (CAR_HALF + obs["half"] + 0.20):
+                    # Close shave: bonus points + a squirt of nitro.
+                    score += 3
+                    boost_amount = min(1.0, boost_amount + 0.10)
+                    floating_texts.append(FloatingText(WIDTH // 2, HEIGHT - 120,
+                                                       "NEAR MISS +3", (245, 200, 80)))
                 else:
                     score += 1
                     floating_texts.append(FloatingText(WIDTH // 2, HEIGHT - 120, "+1", NEON_GREEN))
@@ -825,26 +881,44 @@ def main():
                 if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
                     steer += 1
 
-                boosting = (keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]) and boost_amount > 0.05
+                braking = keys[pygame.K_DOWN] or keys[pygame.K_s]
+                boosting = ((keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
+                            and boost_amount > 0.05 and not braking)
                 if boosting:
                     boost_amount = max(0.0, boost_amount - dt * 0.5)
+                elif braking:
+                    boost_amount = min(1.0, boost_amount + dt * 0.28)
                 else:
                     boost_amount = min(1.0, boost_amount + dt * 0.18)
                 boost_factor += ((1.0 if boosting else 0.0) - boost_factor) * min(1, dt * 6)
+                braking_factor += ((1.0 if braking else 0.0) - braking_factor) * min(1, dt * 8)
 
-                target = boost_max if boosting else normal_max
-                speed += (target - speed) * min(1, dt * 1.3)
+                # Cruise speed ramps up gently with difficulty instead of
+                # jumping straight to full speed; brake to recover control.
+                cruise = lerp(normal_max * 0.58, normal_max, current_difficulty())
+                if braking:
+                    target = normal_max * 0.38
+                    rate = dt * 2.2
+                elif boosting:
+                    target = boost_max
+                    rate = dt * 0.9
+                else:
+                    target = cruise
+                    rate = dt * 0.75
+                speed += (target - speed) * min(1, rate)
 
                 prev_t = traveled
                 position = (position + speed * dt) % TRACK_LENGTH
                 traveled += speed * dt
 
-                turn = 1.75
+                # Steering gets a little sharper at speed so lane changes
+                # stay quick and predictable.
+                turn = 1.9 + (speed / normal_max) * 0.9
                 player_x = clamp(player_x + steer * turn * dt, -MAX_OFFSET, MAX_OFFSET)
                 speed_ratio = speed / normal_max
-                tilt_target = steer * (14 + speed_ratio * 12)
+                tilt_target = steer * (12 + speed_ratio * 12)
                 tilt += (tilt_target - tilt) * min(1, dt * 8)
-                bounce = math.sin(t * 12) * 2.2
+                bounce = math.sin(t * 12) * (0.8 + speed_ratio * 1.6)
 
                 manage_obstacles()
                 check_collisions(prev_t)
@@ -880,7 +954,8 @@ def main():
             for ft in floating_texts:
                 ft.draw(surface)
 
-            draw_player(surface, car_img, player_x, tilt, bounce, boost_factor > 0.3)
+            draw_player(surface, car_img, player_x, tilt, bounce,
+                        boosting=boost_factor > 0.3, braking=braking_factor > 0.3)
 
             # Speed lines (only when fast)
             speed_ratio = speed / normal_max
