@@ -1,219 +1,992 @@
-# Writting by Mohammad Hossein Yaghubi
+# Written by Mohammad Hossein Yaghubi
 # Email: m.h.yaghubi.info@gmail.com
 # --------------------------------------
 # Github: https://github.com/MohammadHosseinYaghubi/BugRace
 # --------------------------------------
-# Python Version: 3.10
-# Pygame Version: 1.7
-# --------------------------------------
+# NEON DRIFT EDITION — pseudo-3D behind-the-car racer (OutRun / Need-for-Speed vibe)
 
-import pygame
-import time
+import json
+import math
+import os
 import random
+import sys
+import pygame
 
-# Initialize Pygame
+# ----------------------------------------------------------------------------
+# Initialization
+# ----------------------------------------------------------------------------
 pygame.init()
+try:
+    pygame.mixer.init()
+    AUDIO_AVAILABLE = True
+except pygame.error:
+    AUDIO_AVAILABLE = False
 
-# Load sounds
-crash_sound = pygame.mixer.Sound("lose-m.wav")
-pygame.mixer.music.load("world-m.ogg")
+# ----------------------------------------------------------------------------
+# Constants
+# ----------------------------------------------------------------------------
+WIDTH = 960
+HEIGHT = 600
+FPS = 60
+HORIZON = HEIGHT // 2
 
-# Game window dimensions
-display_width = 800
-display_height = 600
+SEGMENT_LENGTH = 200
+RUMBLE_LENGTH = 3
+ROAD_WIDTH = 2000          # half-width of the road in world units
+CAMERA_HEIGHT = 1000
+FOV = 100
+CAMERA_DEPTH = 1.0 / math.tan(math.radians(FOV / 2))
+DRAW_DISTANCE = 130        # segments rendered ahead
+LANES = 3
 
-# Colors
-black = (0, 0, 0)
-white = (255, 255, 255)
-red = (200, 0, 0)
-bright_red = (255, 0, 0)
-green = (0, 200, 0)
-bright_green = (0, 255, 0)
+HIGHSCORE_FILE = "highscore.json"
 
-# Set up the game display
-gameDisplay = pygame.display.set_mode((display_width, display_height))
-pygame.display.set_caption('Race Bug')
+CAR_HALF = 0.13            # player half-width in road fraction (slightly forgiving)
+MAX_OFFSET = 0.82          # how far the player can steer
+LANE_XS = (-2.0 / 3.0, 0.0, 2.0 / 3.0)   # centre of the 3 lanes (road fraction)
+FIRST_OBSTACLE_Z = 18000   # warm-up distance before the first obstacle
 
-# Clock for controlling frame rate
+# ----------------------------------------------------------------------------
+# Palette (synthwave / neon)
+# ----------------------------------------------------------------------------
+SKY_TOP = (18, 8, 42)
+SKY_MID = (60, 18, 92)
+SKY_HORIZON = (255, 92, 150)
+SUN_TOP = (255, 214, 96)
+SUN_BOT = (255, 70, 132)
+MOUNTAIN = (26, 12, 52)
+
+ROAD_L = (46, 46, 70)
+ROAD_D = (38, 38, 58)
+RUMBLE_L = (0, 240, 255)
+RUMBLE_D = (255, 45, 170)
+LANE_COL = (210, 210, 255)
+
+NEON_CYAN = (34, 211, 238)
+NEON_GREEN = (16, 230, 140)
+NEON_RED = (255, 70, 96)
+NEON_PURPLE = (170, 90, 255)
+NEON_PINK = (255, 90, 170)
+WHITE = (240, 245, 255)
+TEXT_SEC = (150, 162, 196)
+
+OBSTACLE_KINDS = {
+    "cone":    {"w": 520,  "h": 760,  "half": 0.10, "color": (255, 150, 40)},
+    "barrier": {"w": 1150, "h": 620,  "half": 0.19, "color": (255, 70, 96)},
+    "mine":    {"w": 560,  "h": 560,  "half": 0.11, "color": (170, 90, 255)},
+}
+
+# ----------------------------------------------------------------------------
+# Display
+# ----------------------------------------------------------------------------
+gameDisplay = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("Bug Race — Neon Drift")
 clock = pygame.time.Clock()
 
-# Load bug image
-bugImg = pygame.image.load("Bug.png")
-bug_width = 48  # Width of the bug
+# ----------------------------------------------------------------------------
+# Assets
+# ----------------------------------------------------------------------------
+bug_img = None
+try:
+    bug_img = pygame.image.load("Bug.png").convert_alpha()
+except pygame.error:
+    bug_img = None
 
-def button(msg, x, y, w, h, ic, ac, action=None):
-    """
-    Create a button with the specified message, position, size, and colors.
-    If the button is clicked, the specified action is executed.
-    """
-    mouse = pygame.mouse.get_pos()
-    click = pygame.mouse.get_pressed()
+crash_sound = None
+if AUDIO_AVAILABLE:
+    try:
+        crash_sound = pygame.mixer.Sound("lose-m.wav")
+        pygame.mixer.music.load("world-m.ogg")
+    except pygame.error:
+        AUDIO_AVAILABLE = False
 
-    # Check if the mouse is over the button
-    if x + w > mouse[0] > x and y + h > mouse[1] > y:
-        pygame.draw.rect(gameDisplay, ac, (x, y, w, h))  # Active color
-        if click[0] == 1 and action is not None:
-            action()  # Execute the action if clicked
+# ----------------------------------------------------------------------------
+# Fonts
+# ----------------------------------------------------------------------------
+def get_font(size, bold=False):
+    return pygame.font.SysFont("segoeui,arial,freesansbold", size, bold=bold)
+
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+def lerp3(c1, c2, t):
+    return (
+        int(lerp(c1[0], c2[0], t)),
+        int(lerp(c1[1], c2[1], t)),
+        int(lerp(c1[2], c2[2], t)),
+    )
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+def load_highscore():
+    if os.path.exists(HIGHSCORE_FILE):
+        try:
+            with open(HIGHSCORE_FILE, "r", encoding="utf-8") as f:
+                return int(json.load(f).get("highscore", 0))
+        except (OSError, ValueError, TypeError):
+            return 0
+    return 0
+
+def save_highscore(score):
+    try:
+        with open(HIGHSCORE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"highscore": score}, f)
+    except OSError:
+        pass
+
+# ----------------------------------------------------------------------------
+# Pre-rendered surfaces
+# ----------------------------------------------------------------------------
+def make_background():
+    surf = pygame.Surface((WIDTH, HEIGHT))
+    # Sky gradient
+    for y in range(HORIZON):
+        t = y / HORIZON
+        if t < 0.6:
+            col = lerp3(SKY_TOP, SKY_MID, t / 0.6)
+        else:
+            col = lerp3(SKY_MID, SKY_HORIZON, (t - 0.6) / 0.4)
+        pygame.draw.line(surf, col, (0, y), (WIDTH, y))
+    # Ground base
+    pygame.draw.rect(surf, (10, 6, 24), (0, HORIZON, WIDTH, HEIGHT - HORIZON))
+    # Stars
+    rng = random.Random(7)
+    for _ in range(140):
+        sx = rng.randint(0, WIDTH)
+        sy = rng.randint(0, HORIZON - 30)
+        r = rng.choice([1, 1, 1, 2])
+        pygame.draw.circle(surf, (255, 255, 255), (sx, sy), r)
+    # Sun
+    sun_r = 120
+    cx = WIDTH // 2
+    cy = HORIZON - 6
+    for yy in range(-sun_r, sun_r):
+        if cy + yy < 0:
+            continue
+        rr = math.sqrt(max(0, sun_r * sun_r - yy * yy))
+        t = (yy + sun_r) / (2 * sun_r)
+        col = lerp3(SUN_TOP, SUN_BOT, t)
+        pygame.draw.line(surf, col, (cx - rr, cy + yy), (cx + rr, cy + yy))
+    # Sun stripes (lower half)
+    for k in range(7):
+        yy = cy + int(sun_r * 0.12) + k * int(sun_r * 0.13)
+        h = int(sun_r * 0.05) + k
+        pygame.draw.rect(surf, (10, 6, 24), (cx - sun_r, yy, sun_r * 2, h))
+    # Mountains
+    pts = [(0, HORIZON)]
+    mx = 0
+    while mx < WIDTH:
+        pts.append((mx, HORIZON - rng.randint(20, 70)))
+        mx += rng.randint(60, 130)
+    pts.append((WIDTH, HORIZON))
+    pygame.draw.polygon(surf, MOUNTAIN, pts)
+    # Distant glow line on horizon
+    pygame.draw.line(surf, (255, 120, 170), (0, HORIZON), (WIDTH, HORIZON), 2)
+    return surf.convert()
+
+def make_car():
+    W, H = 180, 120
+    s = pygame.Surface((W, H), pygame.SRCALPHA)
+    cx = W // 2
+    # Underglow
+    pygame.draw.ellipse(s, (34, 211, 238, 110), (cx - 60, H - 24, 120, 28))
+    # Wheels
+    pygame.draw.rect(s, (12, 12, 22), (cx - 78, H - 50, 28, 44), border_radius=6)
+    pygame.draw.rect(s, (12, 12, 22), (cx + 50, H - 50, 28, 44), border_radius=6)
+    # Body
+    body = [(cx - 64, H - 32), (cx - 54, H - 76), (cx - 22, H - 100),
+            (cx + 22, H - 100), (cx + 54, H - 76), (cx + 64, H - 32)]
+    pygame.draw.polygon(s, (28, 38, 70), body)
+    pygame.draw.polygon(s, (58, 78, 132),
+                        [(cx - 54, H - 44), (cx - 44, H - 72), (cx - 12, H - 90), (cx - 12, H - 44)])
+    # Cockpit
+    pygame.draw.polygon(s, (8, 14, 30), [(cx - 24, H - 74), (cx - 12, H - 94), (cx + 12, H - 94), (cx + 24, H - 74)])
+    pygame.draw.polygon(s, (120, 200, 255, 200), [(cx - 18, H - 76), (cx - 8, H - 90), (cx + 8, H - 90), (cx + 18, H - 76)])
+    # Spoiler
+    pygame.draw.rect(s, (18, 22, 42), (cx - 62, H - 80, 124, 9), border_radius=3)
+    pygame.draw.rect(s, (18, 22, 42), (cx - 56, H - 94, 9, 18))
+    pygame.draw.rect(s, (18, 22, 42), (cx + 47, H - 94, 9, 18))
+    # Taillights
+    pygame.draw.rect(s, NEON_RED, (cx - 50, H - 48, 32, 11), border_radius=4)
+    pygame.draw.rect(s, NEON_RED, (cx + 18, H - 48, 32, 11), border_radius=4)
+    pygame.draw.rect(s, (255, 190, 205), (cx - 47, H - 46, 26, 5), border_radius=2)
+    pygame.draw.rect(s, (255, 190, 205), (cx + 21, H - 46, 26, 5), border_radius=2)
+    return s.convert_alpha()
+
+def make_cone():
+    s = pygame.Surface((70, 96), pygame.SRCALPHA)
+    pygame.draw.polygon(s, (255, 140, 40, 90), [(35, 2), (66, 88), (4, 88)])
+    pygame.draw.polygon(s, (255, 170, 60), [(35, 8), (60, 86), (10, 86)])
+    pygame.draw.rect(s, (255, 255, 255), (24, 42, 22, 9))
+    pygame.draw.rect(s, (255, 255, 255), (22, 62, 26, 9))
+    return s.convert_alpha()
+
+def make_barrier():
+    s = pygame.Surface((130, 84), pygame.SRCALPHA)
+    pygame.draw.rect(s, (190, 28, 48), (4, 4, 122, 76), border_radius=6)
+    for i in range(4):
+        pygame.draw.rect(s, (255, 255, 255), (9 + i * 30, 8, 15, 68))
+    pygame.draw.rect(s, NEON_RED, (4, 4, 122, 76), width=3, border_radius=6)
+    return s.convert_alpha()
+
+def make_mine():
+    s = pygame.Surface((84, 84), pygame.SRCALPHA)
+    pygame.draw.circle(s, (170, 90, 255, 120), (42, 42), 36)
+    pygame.draw.circle(s, (120, 60, 220), (42, 42), 23)
+    pygame.draw.circle(s, (225, 185, 255), (42, 42), 11)
+    return s.convert_alpha()
+
+# ----------------------------------------------------------------------------
+# Track
+# ----------------------------------------------------------------------------
+def ease_in_out(a, b, p):
+    return a + (b - a) * (-math.cos(p * math.pi) / 2 + 0.5)
+
+def build_track():
+    segments = []
+
+    def last_y():
+        return segments[-1]["p2"]["y"] if segments else 0
+
+    def add_segment(curve, y):
+        n = len(segments)
+        segments.append({
+            "index": n,
+            "curve": curve,
+            "color": "light" if (n // RUMBLE_LENGTH) % 2 == 0 else "dark",
+            "p1": {"y": last_y(), "z": n * SEGMENT_LENGTH},
+            "p2": {"y": y, "z": (n + 1) * SEGMENT_LENGTH},
+            "screen": {},
+        })
+
+    def add_road(enter, hold, leave, curve, y):
+        sy = last_y()
+        ey = sy + y * SEGMENT_LENGTH
+        tot = enter + hold + leave
+        for i in range(tot):
+            p = i / tot
+            c = curve * (1 - abs(2 * p - 1))
+            yy = ease_in_out(sy, ey, p)
+            add_segment(c, yy)
+
+    # A varied, looping circuit
+    add_road(40, 40, 40, 0, 0)
+    add_road(45, 45, 45, 2, 0)
+    add_road(40, 40, 40, 0, 28)
+    add_road(45, 45, 45, -2, -28)
+    add_road(40, 40, 40, 0, 0)
+    add_road(50, 50, 50, 4, 0)
+    add_road(45, 45, 45, -4, 0)
+    add_road(40, 40, 40, 0, -34)
+    add_road(40, 40, 40, 0, 34)
+    add_road(45, 45, 45, 3, 0)
+    add_road(45, 45, 45, -3, 0)
+    add_road(40, 40, 40, 0, 0)
+    return segments
+
+TRACK = build_track()
+TRACK_LENGTH = len(TRACK) * SEGMENT_LENGTH
+
+# ----------------------------------------------------------------------------
+# Projection
+# ----------------------------------------------------------------------------
+def project(world_x, world_y, world_z, camera_x, camera_y, camera_z, cam_depth):
+    camz = world_z - camera_z
+    if camz <= 0:
+        camz = 0.0001
+    scale = cam_depth / camz
+    sx = WIDTH / 2 + scale * (world_x - camera_x) * WIDTH / 2
+    sy = HORIZON - scale * (world_y - camera_y) * HEIGHT / 2
+    sw = scale * ROAD_WIDTH * WIDTH / 2
+    return sx, sy, scale, sw
+
+# ----------------------------------------------------------------------------
+# Particle / FX classes
+# ----------------------------------------------------------------------------
+class Particle:
+    def __init__(self, x, y, vx, vy, color, size, life):
+        self.x, self.y = x, y
+        self.vx, self.vy = vx, vy
+        self.color = color
+        self.size = size
+        self.life = life
+        self.max_life = life
+
+    def update(self, dt):
+        self.x += self.vx
+        self.y += self.vy
+        self.vy += 0.3
+        self.life -= dt * 60
+
+    def draw(self, surface):
+        if self.life <= 0:
+            return
+        a = int(255 * (self.life / self.max_life))
+        r = max(1, int(self.size * (self.life / self.max_life)))
+        s = pygame.Surface((r * 2, r * 2), pygame.SRCALPHA)
+        pygame.draw.circle(s, (*self.color[:3], a), (r, r), r)
+        surface.blit(s, (int(self.x - r), int(self.y - r)))
+
+class FloatingText:
+    def __init__(self, x, y, text, color=NEON_CYAN):
+        self.x, self.y = x, y
+        self.text = text
+        self.color = color
+        self.life = 50
+        self.max_life = 50
+
+    def update(self, dt):
+        self.y -= 1.4
+        self.life -= dt * 60
+
+    def draw(self, surface):
+        if self.life <= 0:
+            return
+        a = int(255 * (self.life / self.max_life))
+        txt = get_font(22, bold=True).render(self.text, True, self.color)
+        txt.set_alpha(a)
+        surface.blit(txt, txt.get_rect(center=(int(self.x), int(self.y))))
+
+class SpeedLine:
+    """Radial streak flying outward from the screen centre (speed tunnel)."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.angle = random.uniform(0, math.tau)
+        self.radius = random.uniform(240, 420)
+        self.spd = random.uniform(550, 1100)
+        self.length = random.uniform(24, 70)
+        self.alpha = random.randint(60, 170)
+
+    def update(self, dt):
+        self.radius += self.spd * dt * (self.radius / 300.0)
+        if self.radius > 780:
+            self.reset()
+
+    def draw(self, surface):
+        dx, dy = math.cos(self.angle), math.sin(self.angle)
+        cx, cy = WIDTH // 2, HEIGHT // 2 + 40
+        fade_in = clamp((self.radius - 220) / 260.0, 0.0, 1.0)
+        fade_out = clamp((780 - self.radius) / 220.0, 0.0, 1.0)
+        a = int(self.alpha * fade_in * fade_out)
+        if a <= 0:
+            return
+        x1, y1 = cx + dx * self.radius, cy + dy * self.radius
+        x2, y2 = cx + dx * (self.radius + self.length), cy + dy * (self.radius + self.length)
+        pygame.draw.line(surface, (180, 230, 255, a), (x1, y1), (x2, y2), 2)
+
+# ----------------------------------------------------------------------------
+# Button (UI)
+# ----------------------------------------------------------------------------
+class Button:
+    def __init__(self, text, x, y, w, h, color, hover_color, text_color=WHITE):
+        self.text = text
+        self.rect = pygame.Rect(x, y, w, h)
+        self.color = color
+        self.hover_color = hover_color
+        self.text_color = text_color
+
+    def draw(self, surface, mouse_pos):
+        hovered = self.rect.collidepoint(mouse_pos)
+        draw = self.rect.inflate(4, 4) if hovered else self.rect
+        bg = self.hover_color if hovered else self.color
+        pygame.draw.rect(surface, (0, 0, 0, 100), draw.move(0, 4), border_radius=12)
+        pygame.draw.rect(surface, bg, draw, border_radius=12)
+        if hovered:
+            pygame.draw.rect(surface, WHITE, draw, width=2, border_radius=12)
+        txt = get_font(22, bold=True).render(self.text, True, self.text_color)
+        surface.blit(txt, txt.get_rect(center=draw.center))
+
+    def is_clicked(self, event):
+        return (event.type == pygame.MOUSEBUTTONUP and event.button == 1
+                and self.rect.collidepoint(event.pos))
+
+# ----------------------------------------------------------------------------
+# Rendering: world
+# ----------------------------------------------------------------------------
+def draw_ground_grid(surface, traveled):
+    # Horizontal scrolling lines (perspective)
+    spacing = 900
+    phase = traveled % spacing
+    for m in range(1, 46):
+        dz = m * spacing - phase
+        if dz <= 1:
+            continue
+        scale = CAMERA_DEPTH / dz
+        y = HORIZON + scale * CAMERA_HEIGHT * HEIGHT / 2
+        if y > HEIGHT or y < HORIZON:
+            continue
+        a = int(150 * (1 - (y - HORIZON) / (HEIGHT - HORIZON)))
+        pygame.draw.line(surface, (70, 30, 110), (0, int(y)), (WIDTH, int(y)), 1)
+    # Vertical converging lines
+    for v in [-6, -4, -2, 2, 4, 6]:
+        xbot = WIDTH // 2 + v * 95
+        pygame.draw.line(surface, (70, 30, 110), (xbot, HEIGHT), (WIDTH // 2, HORIZON), 1)
+
+def draw_segment(surface, seg):
+    s = seg["screen"]
+    c = seg["color"]
+    road = (ROAD_L if c == "light" else ROAD_D)
+    rumble = (RUMBLE_L if c == "light" else RUMBLE_D)
+    rw1, rw2 = s["w1"] * 1.28, s["w2"] * 1.28
+    # Rumble (wider underlay)
+    pygame.draw.polygon(surface, rumble, [
+        (s["x1"] - rw1, s["y1"]), (s["x1"] + rw1, s["y1"]),
+        (s["x2"] + rw2, s["y2"]), (s["x2"] - rw2, s["y2"]),
+    ])
+    # Road
+    pygame.draw.polygon(surface, road, [
+        (s["x1"] - s["w1"], s["y1"]), (s["x1"] + s["w1"], s["y1"]),
+        (s["x2"] + s["w2"], s["y2"]), (s["x2"] - s["w2"], s["y2"]),
+    ])
+    # Lane lines (dashed on light segments) — at the thirds, making 3 lanes
+    if c == "light":
+        for off in (-1.0 / 3.0, 1.0 / 3.0):
+            lx1 = s["x1"] + off * s["w1"]
+            lx2 = s["x2"] + off * s["w2"]
+            pygame.draw.line(surface, LANE_COL, (lx1, s["y1"]), (lx2, s["y2"]), 3)
+
+def render_world(surface, fx, position, player_x, traveled, obstacles_by_seg,
+                 cam_depth, icons):
+    base_index = int(position // SEGMENT_LENGTH) % len(TRACK)
+    base = TRACK[base_index]
+    player_y = base["p1"]["y"]
+    camera_y = CAMERA_HEIGHT + player_y
+    x = 0.0
+    dx = 0.0
+    maxy = HEIGHT
+    visible = []
+
+    for n in range(DRAW_DISTANCE):
+        seg = TRACK[(base_index + n) % len(TRACK)]
+        looped = seg["index"] < base_index
+        cam_z = position - (TRACK_LENGTH if looped else 0)
+        sx1, sy1, sc1, sw1 = project(0, seg["p1"]["y"], seg["p1"]["z"],
+                                     player_x * ROAD_WIDTH - x, camera_y, cam_z, cam_depth)
+        sx2, sy2, sc2, sw2 = project(0, seg["p2"]["y"], seg["p2"]["z"],
+                                     player_x * ROAD_WIDTH - x - dx, camera_y, cam_z, cam_depth)
+        seg["screen"] = {"x1": sx1, "y1": sy1, "w1": sw1, "x2": sx2, "y2": sy2,
+                         "w2": sw2, "scale": sc1}
+        if sc1 <= 0 or sc2 <= 0 or sy2 >= sy1 or sy2 >= maxy:
+            x += dx
+            dx += seg["curve"]
+            continue
+        visible.append(seg)
+        maxy = sy2
+        x += dx
+        dx += seg["curve"]
+
+    for seg in reversed(visible):
+        draw_segment(surface, seg)
+
+    # Sprites (far to near)
+    for seg in reversed(visible):
+        idx = seg["index"]
+        if idx in obstacles_by_seg:
+            for obs in obstacles_by_seg[idx]:
+                draw_sprite(surface, fx, seg["screen"], obs, icons)
+    return visible
+
+def draw_sprite(surface, fx, scr, obs, icons):
+    scale = scr["scale"]
+    sx = scr["x1"] + obs["offset"] * scr["w1"]
+    sy = scr["y1"]
+    dest_w = scale * obs["w"] * WIDTH / 2
+    dest_h = scale * obs["h"] * HEIGHT / 2
+    if dest_w < 2 or dest_h < 2:
+        return
+    icon = icons[obs["kind"]]
+    img = pygame.transform.smoothscale(icon, (max(2, int(dest_w)), max(2, int(dest_h))))
+    rect = img.get_rect(midbottom=(int(sx), int(sy)))
+    surface.blit(img, rect)
+    # Glow shadow
+    sh = pygame.Surface((rect.width, 14), pygame.SRCALPHA)
+    pygame.draw.ellipse(sh, (0, 0, 0, 90), (0, 0, rect.width, 14))
+    surface.blit(sh, (rect.left, rect.bottom - 10))
+
+# ----------------------------------------------------------------------------
+# Rendering: player + HUD
+# ----------------------------------------------------------------------------
+def draw_player(surface, car_img, player_x, tilt, bounce, boosting, braking=False):
+    base_x = WIDTH // 2
+    base_y = HEIGHT - 36 + bounce
+    # Brake-light glow
+    if braking:
+        glow = pygame.Surface((150, 26), pygame.SRCALPHA)
+        pygame.draw.ellipse(glow, (255, 40, 60, 150), (0, 0, 150, 26))
+        surface.blit(glow, (base_x - 75, base_y + 16))
+    # Flame when boosting
+    if boosting:
+        flame = random.randint(20, 40)
+        fl = pygame.Surface((60, flame), pygame.SRCALPHA)
+        pygame.draw.polygon(fl, (255, 180, 40, 200),
+                            [(30, 0), (10, flame), (50, flame)])
+        pygame.draw.polygon(fl, (255, 90, 30, 220),
+                            [(30, 0), (18, flame), (42, flame)])
+        surface.blit(fl, (base_x - 30, base_y + 26))
+    rotated = pygame.transform.rotate(car_img, tilt)
+    rect = rotated.get_rect(center=(int(base_x), int(base_y)))
+    surface.blit(rotated, rect)
+
+def draw_speedometer(surface, kmh, ratio):
+    cx, cy, r = WIDTH - 92, HEIGHT - 92, 62
+    pygame.draw.circle(surface, (12, 16, 30, 220), (cx, cy), r + 6)
+    pygame.draw.circle(surface, (20, 26, 46), (cx, cy), r)
+    # Arc
+    start_a = 135
+    end_a = 405
+    pygame.draw.arc(surface, NEON_CYAN, (cx - r, cy - r, r * 2, r * 2),
+                    math.radians(start_a), math.radians(start_a + (end_a - start_a) * ratio), 5)
+    # Needle
+    ang = math.radians(start_a + (end_a - start_a) * ratio)
+    nx = cx + math.cos(ang) * (r - 10)
+    ny = cy + math.sin(ang) * (r - 10)
+    pygame.draw.line(surface, NEON_RED, (cx, cy), (nx, ny), 3)
+    pygame.draw.circle(surface, WHITE, (cx, cy), 4)
+    val = get_font(20, bold=True).render(str(kmh), True, WHITE)
+    surface.blit(val, val.get_rect(center=(cx, cy + 22)))
+    unit = get_font(11, bold=True).render("KM/H", True, TEXT_SEC)
+    surface.blit(unit, unit.get_rect(center=(cx, cy + 40)))
+
+def draw_boost(surface, amount):
+    x, y, w, h = 24, HEIGHT - 40, 200, 14
+    pygame.draw.rect(surface, (20, 26, 46), (x, y, w, h), border_radius=7)
+    fill = int(w * amount)
+    col = NEON_GREEN if amount > 0.3 else NEON_RED
+    if fill > 0:
+        pygame.draw.rect(surface, col, (x, y, fill, h), border_radius=7)
+    label = get_font(12, bold=True).render("NITRO", True, TEXT_SEC)
+    surface.blit(label, (x, y - 16))
+
+def draw_hud(surface, score, highscore, kmh, ratio, boost, muted):
+    bar = pygame.Surface((WIDTH, 50), pygame.SRCALPHA)
+    bar.fill((12, 14, 28, 190))
+    surface.blit(bar, (0, 0))
+    pygame.draw.line(surface, (40, 50, 80), (0, 50), (WIDTH, 50), 1)
+
+    lbl = get_font(14, bold=True)
+    val = get_font(24, bold=True)
+    s1 = lbl.render("SCORE", True, TEXT_SEC)
+    s2 = val.render(str(score), True, NEON_CYAN)
+    surface.blit(s1, (24, 6))
+    surface.blit(s2, (24, 24))
+    b1 = lbl.render("BEST", True, TEXT_SEC)
+    b2 = val.render(str(highscore), True, (245, 200, 80))
+    surface.blit(b1, (150, 6))
+    surface.blit(b2, (150, 24))
+    sp1 = lbl.render("SPEED", True, TEXT_SEC)
+    sp2 = val.render(f"{kmh} km/h", True, NEON_GREEN)
+    surface.blit(sp1, (285, 6))
+    surface.blit(sp2, (285, 24))
+
+    mute_text = "M: Unmute" if muted else "M: Mute"
+    hint = lbl.render(f"P: Pause  SHIFT: Nitro  DOWN: Brake  {mute_text}", True, TEXT_SEC)
+    surface.blit(hint, hint.get_rect(right=WIDTH - 24, centery=25))
+
+    draw_speedometer(surface, kmh, ratio)
+    draw_boost(surface, boost)
+
+# ----------------------------------------------------------------------------
+# Menus
+# ----------------------------------------------------------------------------
+def draw_center_card(surface, w, h):
+    card = pygame.Surface((w, h), pygame.SRCALPHA)
+    pygame.draw.rect(card, (12, 16, 32, 225), (0, 0, w, h), border_radius=22)
+    pygame.draw.rect(card, (40, 52, 84), (0, 0, w, h), width=2, border_radius=22)
+    surface.blit(card, card.get_rect(center=(WIDTH // 2, HEIGHT // 2)))
+
+def draw_intro(surface, highscore, mouse_pos, play_btn, quit_btn, t):
+    # Animated title glow
+    glow = 200 + int(40 * math.sin(t * 3))
+    title = get_font(70, bold=True).render("BUG RACE", True, NEON_CYAN)
+    shadow = get_font(70, bold=True).render("BUG RACE", True, (10, 40, 60))
+    surface.blit(shadow, shadow.get_rect(center=(WIDTH // 2 + 3, 168 + 3)))
+    title.set_alpha(glow)
+    surface.blit(title, title.get_rect(center=(WIDTH // 2, 168)))
+    sub = get_font(20).render("Neon Drift — survive the cyber highway", True, NEON_PINK)
+    surface.blit(sub, sub.get_rect(center=(WIDTH // 2, 222)))
+    hs = get_font(22, bold=True).render(f"HIGH SCORE: {highscore}", True, (245, 200, 80))
+    surface.blit(hs, hs.get_rect(center=(WIDTH // 2, 268)))
+    ctrl = get_font(15).render(
+        "Arrows / A·D steer   •   SHIFT = Nitro   •   DOWN = Brake   •   SPACE to start",
+        True, TEXT_SEC)
+    surface.blit(ctrl, ctrl.get_rect(center=(WIDTH // 2, 312)))
+    play_btn.draw(surface, mouse_pos)
+    quit_btn.draw(surface, mouse_pos)
+
+def draw_pause(surface, mouse_pos, resume_btn, restart_btn):
+    overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    overlay.fill((8, 10, 24, 170))
+    surface.blit(overlay, (0, 0))
+    draw_center_card(surface, 460, 240)
+    p = get_font(46, bold=True).render("PAUSED", True, WHITE)
+    surface.blit(p, p.get_rect(center=(WIDTH // 2, 248)))
+    resume_btn.draw(surface, mouse_pos)
+    restart_btn.draw(surface, mouse_pos)
+
+def draw_gameover(surface, score, highscore, new_record, mouse_pos, retry_btn, menu_btn):
+    overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    overlay.fill((20, 6, 16, 175))
+    surface.blit(overlay, (0, 0))
+    draw_center_card(surface, 500, 330)
+    go = get_font(50, bold=True).render("WRECKED!", True, NEON_RED)
+    surface.blit(go, go.get_rect(center=(WIDTH // 2, 205)))
+    sc = get_font(28, bold=True).render(f"Score: {score}", True, WHITE)
+    surface.blit(sc, sc.get_rect(center=(WIDTH // 2, 268)))
+    if new_record:
+        rec = get_font(22, bold=True).render("NEW HIGH SCORE!", True, (245, 200, 80))
+        surface.blit(rec, rec.get_rect(center=(WIDTH // 2, 312)))
     else:
-        pygame.draw.rect(gameDisplay, ic, (x, y, w, h))  # Inactive color
+        bs = get_font(18).render(f"Best: {highscore}", True, TEXT_SEC)
+        surface.blit(bs, bs.get_rect(center=(WIDTH // 2, 312)))
+    retry_btn.draw(surface, mouse_pos)
+    menu_btn.draw(surface, mouse_pos)
 
-    # Render the button text
-    smallText = pygame.font.Font("freesansbold.ttf", 20)
-    TextSurf, TextRect = text_objects(msg, smallText)
-    TextRect.center = ((x + (w / 2)), (y + (h / 2)))
-    gameDisplay.blit(TextSurf, TextRect)
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def main():
+    bg = make_background()
+    car_img = make_car()
+    icons = {"cone": make_cone(), "barrier": make_barrier(), "mine": make_mine()}
 
-def quitgame():
-    """Quit the game and close the Pygame window."""
-    pygame.quit()
-    quit()
+    highscore = load_highscore()
+    muted = False
+    state = "intro"  # intro, playing, paused, gameover
 
-def game_intro():
-    """Display the game introduction screen."""
-    intro = True
+    # Buttons
+    play_btn = Button("Play", WIDTH // 2 - 210, 380, 190, 54, NEON_GREEN, (52, 211, 153))
+    quit_btn = Button("Quit", WIDTH // 2 + 20, 380, 190, 54, NEON_RED, (248, 113, 113))
+    resume_btn = Button("Resume", WIDTH // 2 - 210, 350, 190, 54, NEON_GREEN, (52, 211, 153))
+    restart_pause_btn = Button("Restart", WIDTH // 2 + 20, 350, 190, 54, (245, 158, 11), (251, 191, 36))
+    retry_btn = Button("Try Again", WIDTH // 2 - 220, 400, 200, 54, NEON_GREEN, (52, 211, 153))
+    menu_btn = Button("Main Menu", WIDTH // 2 + 20, 400, 200, 54, (40, 52, 84), (71, 85, 105))
 
-    while intro:
+    # Game vars
+    player_x = 0.0
+    tilt = 0.0
+    bounce = 0.0
+    position = 0.0
+    traveled = 0.0
+    speed = 0.0
+    score = 0
+    new_record = False
+    countdown = 0.0
+    boost_amount = 1.0
+    shake_frames = 0
+    obstacles = []                # list of dicts (absolute z)
+    obstacles_by_seg = {}         # seg_index -> [obs]
+    spawn_z = FIRST_OBSTACLE_Z
+    last_free_lane = 1            # lane (0/1/2) kept free by the last group
+    particles = []
+    floating_texts = []
+    speed_lines = [SpeedLine() for _ in range(26)]
+    boost_factor = 0.0
+    braking_factor = 0.0
+
+    normal_max = SEGMENT_LENGTH / (1.0 / FPS)      # 12000
+    boost_max = normal_max * 1.5
+
+    def start_new_game():
+        nonlocal player_x, tilt, bounce, position, traveled, speed, score
+        nonlocal new_record, countdown, boost_amount, shake_frames, state
+        nonlocal obstacles, obstacles_by_seg, spawn_z, last_free_lane
+        nonlocal boost_factor, braking_factor
+        player_x = 0.0
+        tilt = 0.0
+        bounce = 0.0
+        position = 0.0
+        traveled = 0.0
+        speed = 0.0
+        score = 0
+        new_record = False
+        countdown = 3.0
+        boost_amount = 1.0
+        boost_factor = 0.0
+        braking_factor = 0.0
+        shake_frames = 0
+        obstacles = []
+        obstacles_by_seg = {}
+        spawn_z = FIRST_OBSTACLE_Z
+        last_free_lane = 1
+        particles.clear()
+        floating_texts.clear()
+        state = "playing"
+        if AUDIO_AVAILABLE and not muted:
+            pygame.mixer.music.play(-1)
+
+    def trigger_crash():
+        nonlocal state, highscore, new_record, shake_frames
+        state = "gameover"
+        shake_frames = 22
+        if AUDIO_AVAILABLE:
+            pygame.mixer.music.stop()
+            if not muted and crash_sound:
+                crash_sound.play()
+        if score > highscore:
+            highscore = score
+            new_record = True
+            save_highscore(highscore)
+        cx, cy = WIDTH // 2, HEIGHT - 60
+        for _ in range(45):
+            ang = random.uniform(0, math.tau)
+            spd = random.uniform(3, 11)
+            particles.append(Particle(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd,
+                                      random.choice([NEON_RED, (245, 200, 80), WHITE]),
+                                      random.randint(3, 8), random.randint(22, 46)))
+
+    def toggle_mute():
+        nonlocal muted
+        muted = not muted
+        if AUDIO_AVAILABLE:
+            if muted:
+                pygame.mixer.music.pause()
+            elif state == "playing":
+                pygame.mixer.music.unpause()
+
+    def current_difficulty():
+        """0 (gentle warm-up) -> 1 (full speed), from score and distance."""
+        return clamp(max(score / 50.0, traveled / 260000.0), 0.0, 1.0)
+
+    def spawn_obstacle(z, lane):
+        kind = random.choices(["cone", "barrier", "mine"], weights=[45, 25, 30])[0]
+        info = OBSTACLE_KINDS[kind]
+        obs = {"z": z, "lane": lane, "offset": LANE_XS[lane], "kind": kind,
+               "w": info["w"], "h": info["h"], "half": info["half"], "hit": False}
+        obstacles.append(obs)
+        seg_idx = int(z // SEGMENT_LENGTH) % len(TRACK)
+        obstacles_by_seg.setdefault(seg_idx, []).append(obs)
+
+    def spawn_obstacle_group(z):
+        """Block 1-2 of the 3 lanes, always leaving a reachable lane free."""
+        nonlocal last_free_lane
+        d = current_difficulty()
+        # The guaranteed-free lane is at most one lane away from the previous
+        # group's free lane, so the player can always steer into it in time.
+        reachable = [l for l in range(LANES) if abs(l - last_free_lane) <= 1]
+        free_lane = random.choice(reachable)
+        blocked = [l for l in range(LANES) if l != free_lane]
+        if d < 0.15:
+            count = 1
+        elif d < 0.4:
+            count = 2 if random.random() < 0.45 else 1
+        else:
+            count = 2 if random.random() < 0.72 else 1
+        for lane in random.sample(blocked, count):
+            spawn_obstacle(z, lane)
+        last_free_lane = free_lane
+
+    def manage_obstacles():
+        nonlocal spawn_z
+        # Spawn groups ahead, spaced by *time* (not fixed distance) so the
+        # player always gets a fair reaction window at any speed.
+        while spawn_z < traveled + DRAW_DISTANCE * SEGMENT_LENGTH:
+            spawn_obstacle_group(spawn_z)
+            d = current_difficulty()
+            expected_speed = lerp(normal_max * 0.58, normal_max, d)
+            gap_seconds = lerp(1.55, 0.95, d) * random.uniform(0.92, 1.22)
+            spawn_z += max(5200, expected_speed * gap_seconds)
+        # Remove far behind
+        for obs in obstacles[:]:
+            if obs["z"] < traveled - 1200:
+                obstacles.remove(obs)
+                seg_idx = int(obs["z"] // SEGMENT_LENGTH) % len(TRACK)
+                if seg_idx in obstacles_by_seg and obs in obstacles_by_seg[seg_idx]:
+                    obstacles_by_seg[seg_idx].remove(obs)
+
+    def check_collisions(prev_t):
+        nonlocal score, boost_amount
+        for obs in obstacles:
+            if obs["hit"]:
+                continue
+            if prev_t < obs["z"] <= traveled:
+                obs["hit"] = True
+                gap = abs(player_x - obs["offset"])
+                if gap < (CAR_HALF + obs["half"]):
+                    trigger_crash()
+                    return
+                elif gap < (CAR_HALF + obs["half"] + 0.20):
+                    # Close shave: bonus points + a squirt of nitro.
+                    score += 3
+                    boost_amount = min(1.0, boost_amount + 0.10)
+                    floating_texts.append(FloatingText(WIDTH // 2, HEIGHT - 120,
+                                                       "NEAR MISS +3", (245, 200, 80)))
+                else:
+                    score += 1
+                    floating_texts.append(FloatingText(WIDTH // 2, HEIGHT - 120, "+1", NEON_GREEN))
+
+    running = True
+    t = 0.0
+    while running:
+        dt = min(0.05, clock.tick(FPS) / 1000)
+        t += dt
+        mouse_pos = pygame.mouse.get_pos()
+
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 pygame.quit()
-                quit()
-
-        gameDisplay.fill(white)
-        largeText = pygame.font.Font('freesansbold.ttf', 90)
-        TextSurf, TextRect = text_objects("Let's Play Game", largeText)
-        TextRect.center = ((display_width / 2), (display_height / 2))
-        gameDisplay.blit(TextSurf, TextRect)
-
-        # Create Play and Quit buttons
-        button("Play!", 150, 450, 100, 50, green, bright_green, game_loop)
-        button("Quit", 550, 450, 100, 50, red, bright_red, quitgame)
-
-        pygame.display.update()
-
-def stuff_dodged(count):
-    """Display the number of obstacles dodged (score)."""
-    font = pygame.font.SysFont(None, 25)
-    text = font.render("Score: " + str(count), True, red)
-    gameDisplay.blit(text, (0, 0))
-
-def stuff(stuffx, stuffy, stuffw, stuffh, color):
-    """Draw an obstacle on the screen."""
-    pygame.draw.rect(gameDisplay, color, [stuffx, stuffy, stuffw, stuffh])
-
-def bug(x, y):
-    """Draw the bug on the screen."""
-    gameDisplay.blit(bugImg, (x, y))
-
-def text_objects(text, font):
-    """Create a text surface and its rectangle for rendering."""
-    textSurface = font.render(text, True, black)
-    return textSurface, textSurface.get_rect()
-
-def message_display(text):
-    """Display a message on the screen for 2 seconds."""
-    largeText = pygame.font.Font('freesansbold.ttf', 90)
-    TextSurf, TextRect = text_objects(text, largeText)
-    TextRect.center = ((display_width / 2), (display_height / 2))
-    gameDisplay.blit(TextSurf, TextRect)
-    pygame.display.update()
-
-    time.sleep(2)
-    game_loop()
-
-def crash():
-    """Handle the crash event."""
-    pygame.mixer.music.stop()
-    pygame.mixer.Sound.play(crash_sound)
-
-    # Display crash message
-    largeText = pygame.font.Font('freesansbold.ttf', 90)
-    TextSurf, TextRect = text_objects("You Crashed", largeText)
-    TextRect.center = ((display_width / 2), (display_height / 2))
-    gameDisplay.blit(TextSurf, TextRect)
-
-    while True:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                pygame.quit()
-                quit()
-
-        # Create Try Again and Quit buttons
-        button("Try Again", 150, 450, 100, 50, green, bright_green, game_loop)
-        button("Quit", 550, 450, 100, 50, red, bright_red, quitgame)
-
-        pygame.display.update()
-
-def game_loop():
-    """Main game loop."""
-    pygame.mixer.music.play(-1)  # Play background music in a loop
-
-    # Initial bug position
-    x = (display_width * 0.45)
-    y = (display_height * 0.8)
-
-    x_change = 0  # Change in bug's x position
-
-    # Initial obstacle position and properties
-    stuff_startx = random.randrange(0, display_width)
-    stuff_starty = -700
-    stuff_speed = 7
-    stuff_width = 100
-    stuff_height = 100
-
-    dodged = 0  # Number of obstacles dodged
-
-    gameExit = False
-
-    while not gameExit:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                pygame.quit()
-                quit()
-
-            # Handle bug movement
+                sys.exit()
             if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_LEFT:
-                    x_change = -5
-                elif event.key == pygame.K_RIGHT:
-                    x_change = 5
-            if event.type == pygame.KEYUP:
-                if event.key == pygame.K_LEFT or event.key == pygame.K_RIGHT:
-                    x_change = 0
+                if event.key == pygame.K_m:
+                    toggle_mute()
+                if state == "intro":
+                    if event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                        start_new_game()
+                elif state == "playing":
+                    if event.key in (pygame.K_p, pygame.K_ESCAPE):
+                        state = "paused"
+                        if AUDIO_AVAILABLE:
+                            pygame.mixer.music.pause()
+                elif state == "paused":
+                    if event.key in (pygame.K_p, pygame.K_ESCAPE):
+                        state = "playing"
+                        if AUDIO_AVAILABLE and not muted:
+                            pygame.mixer.music.unpause()
+                elif state == "gameover":
+                    if event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                        start_new_game()
+            if state == "intro":
+                if play_btn.is_clicked(event):
+                    start_new_game()
+                elif quit_btn.is_clicked(event):
+                    pygame.quit()
+                    sys.exit()
+            elif state == "paused":
+                if resume_btn.is_clicked(event):
+                    state = "playing"
+                    if AUDIO_AVAILABLE and not muted:
+                        pygame.mixer.music.unpause()
+                elif restart_pause_btn.is_clicked(event):
+                    start_new_game()
+            elif state == "gameover":
+                if retry_btn.is_clicked(event):
+                    start_new_game()
+                elif menu_btn.is_clicked(event):
+                    state = "intro"
 
-        x += x_change
-        gameDisplay.fill(white)
+        # ----- Update -----
+        if state == "playing":
+            if countdown > 0:
+                countdown -= dt
+            else:
+                keys = pygame.key.get_pressed()
+                steer = 0
+                if keys[pygame.K_LEFT] or keys[pygame.K_a]:
+                    steer -= 1
+                if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
+                    steer += 1
 
-        # Draw the obstacle
-        stuff(stuff_startx, stuff_starty, stuff_width, stuff_height, red)
-        stuff_starty += stuff_speed
+                braking = keys[pygame.K_DOWN] or keys[pygame.K_s]
+                boosting = ((keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
+                            and boost_amount > 0.05 and not braking)
+                if boosting:
+                    boost_amount = max(0.0, boost_amount - dt * 0.5)
+                elif braking:
+                    boost_amount = min(1.0, boost_amount + dt * 0.28)
+                else:
+                    boost_amount = min(1.0, boost_amount + dt * 0.18)
+                boost_factor += ((1.0 if boosting else 0.0) - boost_factor) * min(1, dt * 6)
+                braking_factor += ((1.0 if braking else 0.0) - braking_factor) * min(1, dt * 8)
 
-        # Display the score
-        stuff_dodged(dodged)
+                # Cruise speed ramps up gently with difficulty instead of
+                # jumping straight to full speed; brake to recover control.
+                cruise = lerp(normal_max * 0.58, normal_max, current_difficulty())
+                if braking:
+                    target = normal_max * 0.38
+                    rate = dt * 2.2
+                elif boosting:
+                    target = boost_max
+                    rate = dt * 0.9
+                else:
+                    target = cruise
+                    rate = dt * 0.75
+                speed += (target - speed) * min(1, rate)
 
-        # Draw the bug
-        bug(x, y)
+                prev_t = traveled
+                position = (position + speed * dt) % TRACK_LENGTH
+                traveled += speed * dt
 
-        # Check for collisions with the window edges
-        if x > display_width - bug_width or x < 0:
-            crash()
+                # Steering gets a little sharper at speed so lane changes
+                # stay quick and predictable.
+                turn = 1.9 + (speed / normal_max) * 0.9
+                player_x = clamp(player_x + steer * turn * dt, -MAX_OFFSET, MAX_OFFSET)
+                speed_ratio = speed / normal_max
+                tilt_target = steer * (12 + speed_ratio * 12)
+                tilt += (tilt_target - tilt) * min(1, dt * 8)
+                bounce = math.sin(t * 12) * (0.8 + speed_ratio * 1.6)
 
-        # Check if the obstacle has passed the bug
-        if stuff_starty > display_height:
-            stuff_starty = 0 - stuff_height
-            stuff_startx = random.randrange(0, display_width)
-            dodged += 1
-            stuff_speed += 1
+                manage_obstacles()
+                check_collisions(prev_t)
 
-        # Check for collisions with the obstacle
-        if y < stuff_starty + stuff_height:
-            if x > stuff_startx and x < stuff_startx + stuff_width or x + bug_width > stuff_startx and x + bug_width < stuff_startx + stuff_width:
-                crash()
+        for p in particles[:]:
+            p.update(dt)
+            if p.life <= 0:
+                particles.remove(p)
+        for ft in floating_texts[:]:
+            ft.update(dt)
+            if ft.life <= 0:
+                floating_texts.remove(ft)
+        for sl in speed_lines:
+            sl.update(dt)
 
+        # ----- Render -----
+        surface = pygame.Surface((WIDTH, HEIGHT))
+        fx = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+
+        if state == "intro":
+            surface.blit(bg, (0, 0))
+            draw_ground_grid(surface, t * 600)
+            draw_intro(surface, highscore, mouse_pos, play_btn, quit_btn, t)
+        else:
+            cam_depth = CAMERA_DEPTH * (1 + 0.12 * boost_factor)
+            surface.blit(bg, (0, 0))
+            draw_ground_grid(surface, traveled)
+            render_world(surface, fx, position, player_x, traveled, obstacles_by_seg,
+                         cam_depth, icons)
+
+            for p in particles:
+                p.draw(surface)
+            for ft in floating_texts:
+                ft.draw(surface)
+
+            draw_player(surface, car_img, player_x, tilt, bounce,
+                        boosting=boost_factor > 0.3, braking=braking_factor > 0.3)
+
+            # Speed lines (only when fast)
+            speed_ratio = speed / normal_max
+            if state == "playing" and (speed_ratio > 0.55 or boost_factor > 0.3):
+                fx.fill((0, 0, 0, 0))
+                for sl in speed_lines:
+                    sl.draw(fx)
+                surface.blit(fx, (0, 0))
+
+            draw_hud(surface, score, highscore, int(speed / normal_max * 320),
+                     clamp(speed / boost_max, 0, 1), boost_amount, muted)
+
+            if state == "playing" and countdown > 0:
+                num = math.ceil(countdown)
+                txt = "GO!" if countdown <= 0.05 else str(num)
+                big = get_font(120, bold=True).render(txt, True, NEON_CYAN if num > 0 else NEON_GREEN)
+                surface.blit(big, big.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 20)))
+            elif state == "paused":
+                draw_pause(surface, mouse_pos, resume_btn, restart_pause_btn)
+            elif state == "gameover":
+                draw_gameover(surface, score, highscore, new_record, mouse_pos, retry_btn, menu_btn)
+
+        # Screen shake
+        shake_x = shake_y = 0
+        if shake_frames > 0:
+            shake_x = random.randint(-7, 7)
+            shake_y = random.randint(-7, 7)
+            shake_frames -= 1
+
+        gameDisplay.blit(surface, (shake_x, shake_y))
         pygame.display.update()
-        clock.tick(60)  # Limit the frame rate to 60 FPS
 
-# Start the game
-game_intro()
-game_loop()
-pygame.quit()
-quit()
+if __name__ == "__main__":
+    main()
