@@ -70,10 +70,12 @@ NEON_PINK = (255, 90, 170)
 WHITE = (240, 245, 255)
 TEXT_SEC = (150, 162, 196)
 
-OBSTACLE_KINDS = {
-    "cone":    {"w": 520,  "h": 760,  "half": 0.10, "color": (255, 150, 40)},
-    "barrier": {"w": 1150, "h": 620,  "half": 0.19, "color": (255, 70, 96)},
-    "mine":    {"w": 560,  "h": 560,  "half": 0.11, "color": (170, 90, 255)},
+# Hazards crash the car; the nitro pickup refills the boost bar when driven over.
+ITEM_KINDS = {
+    "cone":    {"w": 520,  "h": 760,  "half": 0.10, "pickup": False},
+    "barrier": {"w": 1150, "h": 620,  "half": 0.19, "pickup": False},
+    "spikes":  {"w": 700,  "h": 380,  "half": 0.14, "pickup": False},
+    "nitro":   {"w": 560,  "h": 820,  "half": 0.17, "pickup": True},
 }
 
 # ----------------------------------------------------------------------------
@@ -214,7 +216,18 @@ def make_car():
     pygame.draw.rect(s, NEON_RED, (cx - 50, H - 48, 32, 11), border_radius=4)
     pygame.draw.rect(s, NEON_RED, (cx + 18, H - 48, 32, 11), border_radius=4)
     pygame.draw.rect(s, (255, 190, 205), (cx - 47, H - 46, 26, 5), border_radius=2)
-    pygame.draw.rect(s, (255, 190, 205), (cx + 21, H - 46, 26, 5), border_radius=2)
+    # Tyre tread stripes
+    for wx in (cx - 78, cx + 50):
+        for k in range(3):
+            pygame.draw.rect(s, (40, 44, 66), (wx + 3, H - 46 + k * 13, 22, 4))
+    # Diffuser fins
+    for k in range(-2, 3):
+        pygame.draw.line(s, (16, 20, 36), (cx + k * 13, H - 30), (cx + k * 16, H - 12), 3)
+    # Twin exhaust tips
+    for ex in (cx - 48, cx + 28):
+        pygame.draw.rect(s, (90, 98, 120), (ex, H - 38, 20, 11), border_radius=3)
+        pygame.draw.ellipse(s, (10, 10, 18), (ex + 3, H - 35, 14, 6))
+        pygame.draw.ellipse(s, (34, 211, 238), (ex + 7, H - 34, 6, 3))
     return s.convert_alpha()
 
 def make_cone():
@@ -233,11 +246,46 @@ def make_barrier():
     pygame.draw.rect(s, NEON_RED, (4, 4, 122, 76), width=3, border_radius=6)
     return s.convert_alpha()
 
-def make_mine():
-    s = pygame.Surface((84, 84), pygame.SRCALPHA)
-    pygame.draw.circle(s, (170, 90, 255, 120), (42, 42), 36)
-    pygame.draw.circle(s, (120, 60, 220), (42, 42), 23)
-    pygame.draw.circle(s, (225, 185, 255), (42, 42), 11)
+def make_spikes():
+    """Road spike strip — clearly a hazard."""
+    s = pygame.Surface((120, 64), pygame.SRCALPHA)
+    # Base plate
+    pygame.draw.polygon(s, (28, 30, 44), [(6, 58), (18, 40), (102, 40), (114, 58)])
+    pygame.draw.polygon(s, (52, 56, 78), [(18, 40), (102, 40), (114, 58), (6, 58)])
+    # Hazard stripes on the front edge
+    for i in range(6):
+        x = 12 + i * 18
+        pygame.draw.polygon(s, (245, 200, 40), [(x, 58), (x + 9, 58), (x + 13, 48), (x + 4, 48)])
+    # Spikes with red tips
+    for i in range(5):
+        x = 18 + i * 20
+        pygame.draw.polygon(s, (185, 195, 215), [(x, 42), (x + 10, 42), (x + 5, 8)])
+        pygame.draw.polygon(s, NEON_RED, [(x + 2, 22), (x + 8, 22), (x + 5, 8)])
+    return s.convert_alpha()
+
+def make_nitro():
+    """Purple N2O canister pickup — drive over it to refill nitro (not a hazard!)."""
+    s = pygame.Surface((92, 118), pygame.SRCALPHA)
+    cx = 46
+    # Ground glow ring
+    pygame.draw.ellipse(s, (34, 211, 238, 90), (cx - 32, 100, 64, 16))
+    # Canister body
+    pygame.draw.rect(s, (168, 60, 235), (cx - 26, 30, 52, 76), border_radius=12)
+    pygame.draw.rect(s, (205, 120, 255), (cx - 26, 30, 52, 30), border_radius=12)
+    pygame.draw.rect(s, (120, 40, 190), (cx - 26, 84, 52, 22), border_radius=10)
+    # Shine stripe
+    pygame.draw.rect(s, (240, 220, 255), (cx - 18, 38, 9, 58), border_radius=4)
+    # Cap and nozzle
+    pygame.draw.rect(s, (200, 208, 225), (cx - 14, 16, 28, 16), border_radius=4)
+    pygame.draw.rect(s, (140, 150, 175), (cx - 7, 4, 14, 14), border_radius=3)
+    # Lightning bolt
+    pygame.draw.polygon(s, (255, 214, 64),
+                        [(cx + 8, 48), (cx - 6, 74), (cx + 2, 74),
+                         (cx - 4, 96), (cx + 10, 70), (cx + 2, 70)])
+    # Label
+    lbl = pygame.font.SysFont("segoeui,arial,freesansbold", 13, bold=True).render(
+        "N2O", True, WHITE)
+    s.blit(lbl, lbl.get_rect(center=(cx - 11, 94)))
     return s.convert_alpha()
 
 # ----------------------------------------------------------------------------
@@ -493,6 +541,8 @@ def render_world(surface, fx, position, player_x, traveled, obstacles_by_seg,
     return visible
 
 def draw_sprite(surface, fx, scr, obs, icons):
+    if obs.get("gone"):
+        return
     scale = scr["scale"]
     sx = scr["x1"] + obs["offset"] * scr["w1"]
     sy = scr["y1"]
@@ -512,24 +562,45 @@ def draw_sprite(surface, fx, scr, obs, icons):
 # ----------------------------------------------------------------------------
 # Rendering: player + HUD
 # ----------------------------------------------------------------------------
-def draw_player(surface, car_img, player_x, tilt, bounce, boosting, braking=False):
-    base_x = WIDTH // 2
-    base_y = HEIGHT - 36 + bounce
-    # Brake-light glow
-    if braking:
-        glow = pygame.Surface((150, 26), pygame.SRCALPHA)
-        pygame.draw.ellipse(glow, (255, 40, 60, 150), (0, 0, 150, 26))
-        surface.blit(glow, (base_x - 75, base_y + 16))
-    # Flame when boosting
-    if boosting:
-        flame = random.randint(20, 40)
-        fl = pygame.Surface((60, flame), pygame.SRCALPHA)
-        pygame.draw.polygon(fl, (255, 180, 40, 200),
-                            [(30, 0), (10, flame), (50, flame)])
-        pygame.draw.polygon(fl, (255, 90, 30, 220),
-                            [(30, 0), (18, flame), (42, flame)])
-        surface.blit(fl, (base_x - 30, base_y + 26))
-    rotated = pygame.transform.rotate(car_img, tilt)
+def draw_player(surface, car_img, tilt, bounce, boost=0.0, brake=0.0, steer=0.0):
+    # Lateral body shift follows the steering, so the car visibly leans into moves.
+    base_x = WIDTH // 2 + steer * 14
+    # Squat under boost, dive under braking. Raised so the whole car,
+    # exhaust flames and underglow stay on screen.
+    base_y = HEIGHT - 84 + bounce + boost * 3 + brake * 4
+
+    # Pulsing underglow (cyan on nitro, red-hot under braking)
+    glow_strength = max(boost, brake)
+    if glow_strength > 0.05:
+        col = (34, 211, 238) if boost >= brake else (255, 45, 70)
+        glow = pygame.Surface((176, 32), pygame.SRCALPHA)
+        pygame.draw.ellipse(glow, (*col, int(28 + 42 * glow_strength)), (0, 0, 176, 32))
+        pygame.draw.ellipse(glow, (*col, int(45 + 65 * glow_strength)), (22, 5, 132, 22))
+        surface.blit(glow, (int(base_x - 88), int(base_y + 30)))
+
+    # Twin exhaust flames while boosting
+    if boost > 0.05:
+        for ex_off in (-38, 38):
+            flame_len = int((16 + 34 * boost) * random.uniform(0.7, 1.3))
+            flame_w = int(18 + 10 * boost)
+            fl = pygame.Surface((flame_w, flame_len), pygame.SRCALPHA)
+            pygame.draw.polygon(fl, (255, 120, 30, 210),
+                                [(0, 0), (flame_w, 0), (flame_w // 2, flame_len)])
+            pygame.draw.polygon(fl, (255, 200, 70, 230),
+                                [(flame_w * 0.25, 0), (flame_w * 0.75, 0),
+                                 (flame_w // 2, flame_len * 0.75)])
+            pygame.draw.polygon(fl, (140, 220, 255, 220),
+                                [(flame_w * 0.4, 0), (flame_w * 0.6, 0),
+                                 (flame_w // 2, flame_len * 0.4)])
+            surface.blit(fl, (int(base_x + ex_off - flame_w // 2), int(base_y + 34)))
+
+    # Yaw squash when steering + pitch squash under boost/brake, then roll.
+    yaw = 1.0 - abs(steer) * 0.06
+    pitch_h = 1.0 - boost * 0.05 - brake * 0.06
+    new_w = max(10, int(car_img.get_width() * yaw))
+    new_h = max(10, int(car_img.get_height() * pitch_h))
+    scaled = pygame.transform.smoothscale(car_img, (new_w, new_h))
+    rotated = pygame.transform.rotate(scaled, tilt)
     rect = rotated.get_rect(center=(int(base_x), int(base_y)))
     surface.blit(rotated, rect)
 
@@ -616,6 +687,10 @@ def draw_intro(surface, highscore, mouse_pos, play_btn, quit_btn, t):
         "Arrows / A·D steer   •   SHIFT = Nitro   •   DOWN = Brake   •   SPACE to start",
         True, TEXT_SEC)
     surface.blit(ctrl, ctrl.get_rect(center=(WIDTH // 2, 312)))
+    legend = get_font(15, bold=True).render(
+        "Purple N2O canister = nitro refill   •   spikes / barriers / cones = danger",
+        True, (205, 120, 255))
+    surface.blit(legend, legend.get_rect(center=(WIDTH // 2, 342)))
     play_btn.draw(surface, mouse_pos)
     quit_btn.draw(surface, mouse_pos)
 
@@ -653,7 +728,8 @@ def draw_gameover(surface, score, highscore, new_record, mouse_pos, retry_btn, m
 def main():
     bg = make_background()
     car_img = make_car()
-    icons = {"cone": make_cone(), "barrier": make_barrier(), "mine": make_mine()}
+    icons = {"cone": make_cone(), "barrier": make_barrier(),
+             "spikes": make_spikes(), "nitro": make_nitro()}
 
     highscore = load_highscore()
     muted = False
@@ -688,6 +764,7 @@ def main():
     speed_lines = [SpeedLine() for _ in range(26)]
     boost_factor = 0.0
     braking_factor = 0.0
+    steer_smooth = 0.0
 
     normal_max = SEGMENT_LENGTH / (1.0 / FPS)      # 12000
     boost_max = normal_max * 1.5
@@ -696,7 +773,7 @@ def main():
         nonlocal player_x, tilt, bounce, position, traveled, speed, score
         nonlocal new_record, countdown, boost_amount, shake_frames, state
         nonlocal obstacles, obstacles_by_seg, spawn_z, last_free_lane
-        nonlocal boost_factor, braking_factor
+        nonlocal boost_factor, braking_factor, steer_smooth
         player_x = 0.0
         tilt = 0.0
         bounce = 0.0
@@ -709,6 +786,7 @@ def main():
         boost_amount = 1.0
         boost_factor = 0.0
         braking_factor = 0.0
+        steer_smooth = 0.0
         shake_frames = 0
         obstacles = []
         obstacles_by_seg = {}
@@ -753,17 +831,23 @@ def main():
         """0 (gentle warm-up) -> 1 (full speed), from score and distance."""
         return clamp(max(score / 50.0, traveled / 260000.0), 0.0, 1.0)
 
-    def spawn_obstacle(z, lane):
-        kind = random.choices(["cone", "barrier", "mine"], weights=[45, 25, 30])[0]
-        info = OBSTACLE_KINDS[kind]
+    def spawn_item(z, lane, kind):
+        info = ITEM_KINDS[kind]
         obs = {"z": z, "lane": lane, "offset": LANE_XS[lane], "kind": kind,
+               "pickup": info["pickup"], "gone": False,
                "w": info["w"], "h": info["h"], "half": info["half"], "hit": False}
         obstacles.append(obs)
         seg_idx = int(z // SEGMENT_LENGTH) % len(TRACK)
         obstacles_by_seg.setdefault(seg_idx, []).append(obs)
+        return obs
 
     def spawn_obstacle_group(z):
-        """Block 1-2 of the 3 lanes, always leaving a reachable lane free."""
+        """Block 1-2 of the 3 lanes, always leaving a reachable lane free.
+
+        Sometimes also place a nitro canister: usually in the free lane
+        (safe reward), sometimes in a neighbouring blocked lane a little
+        before the group (riskier detour, visible well in advance).
+        """
         nonlocal last_free_lane
         d = current_difficulty()
         # The guaranteed-free lane is at most one lane away from the previous
@@ -778,7 +862,16 @@ def main():
         else:
             count = 2 if random.random() < 0.72 else 1
         for lane in random.sample(blocked, count):
-            spawn_obstacle(z, lane)
+            kind = random.choices(["cone", "barrier", "spikes"],
+                                  weights=[45, 25, 30])[0]
+            spawn_item(z, lane, kind)
+        if random.random() < 0.45:
+            if random.random() < 0.62:
+                spawn_item(z, free_lane, "nitro")
+            else:
+                adjacent = [l for l in blocked if abs(l - free_lane) == 1]
+                if adjacent:
+                    spawn_item(z - 2800, random.choice(adjacent), "nitro")
         last_free_lane = free_lane
 
     def manage_obstacles():
@@ -807,6 +900,23 @@ def main():
             if prev_t < obs["z"] <= traveled:
                 obs["hit"] = True
                 gap = abs(player_x - obs["offset"])
+                if obs["pickup"]:
+                    # Nitro canister: collecting it can never crash the car.
+                    if gap < (CAR_HALF + obs["half"]):
+                        obs["gone"] = True
+                        boost_amount = min(1.0, boost_amount + 0.35)
+                        score += 5
+                        floating_texts.append(FloatingText(WIDTH // 2, HEIGHT - 120,
+                                                           "NITRO +5", NEON_CYAN))
+                        cx, cy = WIDTH // 2, HEIGHT - 80
+                        for _ in range(20):
+                            ang = random.uniform(0, math.tau)
+                            spd = random.uniform(2, 8)
+                            particles.append(Particle(
+                                cx, cy, math.cos(ang) * spd, math.sin(ang) * spd,
+                                random.choice([NEON_CYAN, NEON_PURPLE, (255, 214, 64)]),
+                                random.randint(3, 7), random.randint(18, 36)))
+                    continue
                 if gap < (CAR_HALF + obs["half"]):
                     trigger_crash()
                     return
@@ -911,14 +1021,39 @@ def main():
                 position = (position + speed * dt) % TRACK_LENGTH
                 traveled += speed * dt
 
-                # Steering gets a little sharper at speed so lane changes
-                # stay quick and predictable.
+                # Steering is smoothed so the car eases into lane changes
+                # instead of snapping; it gets sharper at speed.
+                steer_smooth += (steer - steer_smooth) * min(1, dt * 10)
                 turn = 1.9 + (speed / normal_max) * 0.9
-                player_x = clamp(player_x + steer * turn * dt, -MAX_OFFSET, MAX_OFFSET)
+                player_x = clamp(player_x + steer_smooth * turn * dt, -MAX_OFFSET, MAX_OFFSET)
                 speed_ratio = speed / normal_max
-                tilt_target = steer * (12 + speed_ratio * 12)
+                # Negative: pygame rotates counter-clockwise for positive angles,
+                # so steering right should roll the body clockwise (to the right).
+                tilt_target = -steer_smooth * (12 + speed_ratio * 12)
                 tilt += (tilt_target - tilt) * min(1, dt * 8)
-                bounce = math.sin(t * 12) * (0.8 + speed_ratio * 1.6)
+                bounce = (math.sin(t * 13) * 0.7 + math.sin(t * 29 + 1.3) * 0.3) \
+                    * (0.8 + speed_ratio * 1.6)
+
+                # Tyre smoke from the loaded outer wheel in a hard turn,
+                # both rear wheels under hard braking, exhaust sparks on nitro.
+                if abs(steer_smooth) > 0.35 and speed_ratio > 0.5 and random.random() < 0.6:
+                    wheel_x = WIDTH // 2 + (-62 if steer_smooth > 0 else 62)
+                    particles.append(Particle(
+                        wheel_x + random.uniform(-6, 6), HEIGHT - 26,
+                        -steer_smooth * random.uniform(1, 3), random.uniform(-2.5, -0.5),
+                        (185, 195, 215), random.randint(4, 8), random.randint(18, 30)))
+                if braking_factor > 0.5 and speed_ratio > 0.4 and random.random() < 0.4:
+                    for wheel_x in (WIDTH // 2 - 62, WIDTH // 2 + 62):
+                        particles.append(Particle(
+                            wheel_x + random.uniform(-6, 6), HEIGHT - 26,
+                            random.uniform(-1, 1), random.uniform(-1.5, 0.5),
+                            (150, 150, 165), random.randint(4, 7), random.randint(14, 24)))
+                if boosting and random.random() < 0.35:
+                    particles.append(Particle(
+                        WIDTH // 2 + random.choice((-38, 38)), HEIGHT - 32,
+                        random.uniform(-1, 1), random.uniform(2, 5),
+                        random.choice([(255, 170, 60), (255, 214, 64)]),
+                        random.randint(2, 4), random.randint(10, 20)))
 
                 manage_obstacles()
                 check_collisions(prev_t)
@@ -954,8 +1089,8 @@ def main():
             for ft in floating_texts:
                 ft.draw(surface)
 
-            draw_player(surface, car_img, player_x, tilt, bounce,
-                        boosting=boost_factor > 0.3, braking=braking_factor > 0.3)
+            draw_player(surface, car_img, tilt, bounce,
+                        boost=boost_factor, brake=braking_factor, steer=steer_smooth)
 
             # Speed lines (only when fast)
             speed_ratio = speed / normal_max
